@@ -1,198 +1,104 @@
-use super::{Codegen, DescriptorInfo, is_exports_like};
-use crate::util::{escape_js_string_bare, is_valid_identifier, sanitize_identifier};
+use super::{is_valid_binding_identifier, Codegen, DescriptorInfo, DescriptorValue};
 
 impl Codegen {
-    // Try to extract an import statement from a value expression.
-    // Returns `Some("import x from \"ModName\"")` if the pattern matches.
-    //
-    // Local bindings are always sanitized to valid JS identifiers (e.g.
-    // Metro names like `get ActivityIndicator` → `get_ActivityIndicator`) so
-    // they match `Value::Variable` Display / body codegen.
-    pub(super) fn try_import_from_expr(&self, var_name: &str, value: &crate::ir::Expression) -> Option<String> {
-        use crate::ir::Expression;
+    // Try to detect Object.defineProperty(exports, "name", { get: ... }) export patterns.
+    // Returns `Some("export const name = ...;")` if the pattern matches.
+    pub(super) fn define_property_parts<'a>(
+        &self,
+        expr: &'a crate::ir::Expression,
+    ) -> Option<(
+        &'a crate::ir::Expression,
+        &'a str,
+        &'a crate::ir::Expression,
+    )> {
+        use crate::ir::{Constant, Expression, Value};
 
-        let local = sanitize_identifier(var_name);
-        if local.is_empty() {
+        let Expression::Call { callee, arguments } = expr else {
+            return None;
+        };
+        if !self.is_define_property_expr(callee) {
             return None;
         }
 
-        // Pattern 1: require(N) or arg1(dependencyMap[N]) -> import var from "ModName"
-        if let Some(mod_name) = self.resolve_require_module(value) {
-            return Some(format!("import {local} from \"{mod_name}\";"));
+        let args = Self::effective_args(arguments);
+        if let [target, Expression::Value(Value::Constant(Constant::String(name))), descriptor, ..] =
+            args
+        {
+            return Some((target, name, descriptor));
         }
-
-        // Pattern 2: require(N).prop or arg1(dependencyMap[N]).prop -> import { prop as var } from "ModName"
-        if let Expression::Member { object, property, .. } = value {
-            if let Some(mod_name) = self.resolve_require_module(object) {
-                let prop = crate::ir::expr::display::format_key(property);
-                return Some(format_named_import(&prop, &local, &mod_name));
-            }
-        }
-
-        // Pattern 3: wrapper(require(N)) -> import var from "ModName"
-        // Handles _interopDefault, _interopRequireDefault, or any wrapper function around require
-        if let Expression::Call { arguments, .. } = value {
-            for arg in Self::effective_args(arguments) {
-                if let Some(mod_name) = self.resolve_require_module(arg) {
-                    return Some(format!("import {local} from \"{mod_name}\";"));
-                }
-            }
-        }
-
-        // Pattern 4: wrapper(require(N)).prop -> import { prop as var } from "ModName"
-        if let Expression::Member { object, property, .. } = value {
-            if let Expression::Call { arguments, .. } = object.as_ref() {
-                for arg in Self::effective_args(arguments) {
-                    if let Some(mod_name) = self.resolve_require_module(arg) {
-                        let prop = crate::ir::expr::display::format_key(property);
-                        return Some(format_named_import(&prop, &local, &mod_name));
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
-    // Try to detect a side-effect import from a bare expression statement.
-    // e.g. `require(N)` or `arg1(dependencyMap[N])` as a standalone statement.
-    pub(super) fn try_side_effect_import(&self, expr: &crate::ir::Expression) -> Option<String> {
-        if let Some(mod_name) = self.resolve_require_module(expr) {
-            return Some(format!("import \"{mod_name}\";"));
+        if let [_, target, Expression::Value(Value::Constant(Constant::String(name))), descriptor, ..] =
+            args
+        {
+            return Some((target, name, descriptor));
         }
         None
     }
 
-    // Try to detect Object.defineProperty(exports, "name", { get: ... }) export patterns.
-    // Returns `Some("export const name = ...;")` if the pattern matches.
+    pub(super) fn define_property_export_parts<'a>(
+        &self,
+        expr: &'a crate::ir::Expression,
+    ) -> Option<(&'a str, &'a crate::ir::Expression)> {
+        let (target, name, descriptor) = self.define_property_parts(expr)?;
+        self.is_export_container_expr(target)
+            .then_some((name, descriptor))
+    }
+
     // Try to convert defineProperty(exports, "name", descriptor) to ESM export.
     // Uses descriptor_vars map to resolve variable-held descriptors.
     pub(super) fn try_define_property_export_with_descriptors(
         &self,
         expr: &crate::ir::Expression,
         descriptor_vars: &std::collections::HashMap<String, DescriptorInfo>,
+        local_bindings: &std::collections::HashSet<String>,
     ) -> Option<String> {
-        use crate::ir::{Expression, Value, Constant};
-
-        let (callee, arguments) = match expr {
-            Expression::Call { callee, arguments } => (callee, arguments),
-            _ => return None,
-        };
-
-        let callee_str = self.generate_expr(callee);
-        if !callee_str.contains("defineProperty") {
-            return None;
-        }
-
-        let args = Self::effective_args(arguments);
-
-        // Determine the argument layout:
-        // Layout A (3 args): defineProperty(exports, "name", descriptor)
-        //   - when effective_args stripped the undefined this-arg
-        // Layout B (4 args): defineProperty(this, exports, "name", descriptor)
-        //   - when the this-arg is Object/globalThis.Object (not undefined, so not stripped)
-        let (target_idx, name_idx, desc_idx) = if args.len() == 3 {
-            (0, 1, 2)
-        } else if args.len() >= 4 {
-            // Check if args[0] is exports-like (Layout A with extra args) or not (Layout B)
-            let first_str = self.generate_expr(&args[0]);
-            if is_exports_like(&first_str) {
-                (0, 1, 2)
-            } else {
-                (1, 2, 3)
-            }
-        } else {
-            return None;
-        };
-
-        // Target arg should be exports-like
-        let target_str = self.generate_expr(&args[target_idx]);
-        if !is_exports_like(&target_str) {
-            return None;
-        }
-
-        // Name arg is the property name (string literal, or a simple variable
-        // already holding a string, rare but seen after const folding gaps).
-        let prop_name = match &args[name_idx] {
-            Expression::Value(Value::Constant(Constant::String(s))) => s.clone(),
-            Expression::Value(Value::Variable(n))
-                if crate::util::is_valid_identifier(n) && !n.starts_with("arg") =>
-            {
-                // Variable used as export name, only accept if it looks like a
-                // real export identifier (not a generic register).
-                n.clone()
-            }
-            _ => return None,
-        };
+        let (prop_name, descriptor) = self.define_property_export_parts(expr)?;
 
         // Skip __esModule
         if prop_name == "__esModule" {
             return None;
         }
-
-        // Try to extract the exported value from the descriptor
-        let descriptor = &args[desc_idx];
-        let exported_value = self.resolve_descriptor_value(descriptor, descriptor_vars);
-
-        if prop_name == "default" {
-            if let Some(val) = exported_value {
-                Some(format!("export default {val};"))
-            } else {
-                Some("export default undefined;".to_string())
-            }
-        } else if let Some(val) = exported_value {
-            // Avoid `export const X = X;` -- use `export { X }` instead
-            if val == prop_name {
-                Some(format!("export {{ {prop_name} }};"))
-            } else {
-                Some(format!("export const {prop_name} = {val};"))
-            }
-        } else {
-            Some(format!("export const {prop_name} = undefined;"))
+        if prop_name != "default" && !is_valid_binding_identifier(prop_name) {
+            return None;
         }
-    }
-}
 
-// Emit a named import, keeping the module specifier as-is (quoted) while
-// ensuring the local binding is a valid identifier. Invalid export names
-// (spaces, etc.) use a string-named import when possible.
-fn format_named_import(prop: &str, local: &str, mod_name: &str) -> String {
-    if is_valid_identifier(prop) {
-        if prop == local {
-            format!("import {{ {prop} }} from \"{mod_name}\";")
-        } else {
-            format!("import {{ {prop} as {local} }} from \"{mod_name}\";")
+        match self.resolve_descriptor_value(descriptor, descriptor_vars)? {
+            DescriptorValue::Data(value) if prop_name == "default" => {
+                Some(format!("export default {};", self.generate_expr(&value)))
+            }
+            DescriptorValue::Data(value) => {
+                if let crate::ir::Expression::Value(crate::ir::Value::Variable(name)) = &value {
+                    let name = crate::util::sanitize_identifier(name);
+                    if name == prop_name {
+                        return local_bindings
+                            .contains(&name)
+                            .then(|| format!("export {{ {name} }};"));
+                    }
+                }
+                Some(format!(
+                    "export const {prop_name} = {};",
+                    self.generate_expr(&value)
+                ))
+            }
+            DescriptorValue::Getter(crate::ir::Expression::Value(crate::ir::Value::Constant(
+                value,
+            ))) if prop_name == "default" => Some(format!("export default {value};")),
+            DescriptorValue::Getter(crate::ir::Expression::Value(crate::ir::Value::Constant(
+                value,
+            ))) => Some(format!("export const {prop_name} = {value};")),
+            DescriptorValue::Getter(crate::ir::Expression::Value(crate::ir::Value::Variable(
+                name,
+            ))) => {
+                let name = crate::util::sanitize_identifier(&name);
+                if !local_bindings.contains(&name) {
+                    return None;
+                }
+                if name == prop_name {
+                    Some(format!("export {{ {name} }};"))
+                } else {
+                    Some(format!("export {{ {name} as {prop_name} }};"))
+                }
+            }
+            DescriptorValue::Getter(_) => None,
         }
-    } else {
-        // ES2022 string export names: import { "get Foo" as get_Foo } from "…"
-        let escaped = escape_js_string_bare(prop);
-        format!("import {{ \"{escaped}\" as {local} }} from \"{mod_name}\";")
-    }
-}
-
-#[cfg(test)]
-mod import_sanitize_tests {
-    use super::format_named_import;
-    use crate::util::sanitize_identifier;
-
-    #[test]
-    fn spaced_default_binding_sanitizes() {
-        let local = sanitize_identifier("get ActivityIndicator");
-        assert_eq!(local, "get_ActivityIndicator");
-        let s = format!("import {local} from \"get ActivityIndicator\";");
-        assert!(s.contains("import get_ActivityIndicator from"));
-        assert!(!s.contains("import get ActivityIndicator from"));
-    }
-
-    #[test]
-    fn spaced_named_export_uses_string_name() {
-        let s = format_named_import("get Foo", "get_Foo", "mod");
-        assert_eq!(s, "import { \"get Foo\" as get_Foo } from \"mod\";");
-    }
-
-    #[test]
-    fn valid_named_shorthand() {
-        let s = format_named_import("AppRegistry", "AppRegistry", "react-native");
-        assert_eq!(s, "import { AppRegistry } from \"react-native\";");
     }
 }

@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 // Parameter role assignments for a Metro factory function.
 //
@@ -98,6 +98,29 @@ impl FactoryRoles {
         }
     }
 
+    pub fn canonical_param_names(&self) -> Vec<Option<String>> {
+        let mut names = vec![None; self.param_count as usize];
+        let mut set = |index: u32, name: &str| {
+            if let Some(slot) = names.get_mut(index as usize) {
+                *slot = Some(name.to_string());
+            }
+        };
+        set(self.global_idx, "global");
+        set(self.require_idx, "require");
+        set(self.module_idx, "module");
+        set(self.exports_idx, "exports");
+        if let Some(index) = self.import_default_idx {
+            set(index, "importDefault");
+        }
+        if let Some(index) = self.import_all_idx {
+            set(index, "importAll");
+        }
+        if let Some(index) = self.deps_idx {
+            set(index, "dependencyMap");
+        }
+        names
+    }
+
     // Handles "arg1", "p1", "require"
     pub fn is_require_param(&self, name: &str) -> bool {
         self.param_name_matches_idx(name, self.require_idx)
@@ -122,15 +145,8 @@ impl FactoryRoles {
     }
 
     pub fn is_deps_param(&self, name: &str) -> bool {
-        if let Some(idx) = self.deps_idx {
-            self.param_name_matches_idx(name, idx)
-        } else {
-            // Heuristic: if param index >= exports_idx + 1, it could be deps
-            if let Some(p_idx) = Self::extract_param_index(name) {
-                return p_idx > self.exports_idx;
-            }
-            false
-        }
+        self.deps_idx
+            .is_some_and(|idx| self.param_name_matches_idx(name, idx))
     }
 
     // Handles canonical role names ("require", "exports", "module", "global",
@@ -254,10 +270,15 @@ mod tests {
     #[test]
     fn classic_4_param_layout() {
         let r = FactoryRoles::from_param_count(4);
-        assert_eq!((r.global_idx, r.require_idx, r.module_idx, r.exports_idx), (0, 1, 2, 3));
+        assert_eq!(
+            (r.global_idx, r.require_idx, r.module_idx, r.exports_idx),
+            (0, 1, 2, 3)
+        );
         assert_eq!(r.import_default_idx, None);
         assert_eq!(r.import_all_idx, None);
         assert_eq!(r.deps_idx, None);
+        assert!(!r.is_deps_param("arg6"));
+        assert!(!r.is_deps_param("dependencyMap"));
         assert!(r.is_module_param("arg2"));
         assert!(r.is_exports_param("arg3"));
         assert!(!r.is_module_param("arg4"));

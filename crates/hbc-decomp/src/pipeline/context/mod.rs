@@ -4,20 +4,135 @@
 mod async_detection;
 mod rendering;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use crate::analysis::ClosureContext;
 use crate::error::Result;
 use crate::file::BytecodeFile;
-use crate::ir::Statement;
+use crate::ir::{Expression, PropertyKey, Statement, Visitor};
 use crate::opcode::BytecodeFormat;
 use crate::transforms::{self, Codegen, CodegenOptions};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use super::{
-    build_closure_context_from_file, generate_ir, get_function_name, get_function_params,
-    build_function_name_index, DecompileOptionsV2,
-};
 use super::ir_gen::convert_yields_to_awaits;
+use super::{
+    build_closure_context_from_file, build_function_name_index, generate_ir, get_function_name,
+    get_function_params, DecompileOptionsV2,
+};
+
+#[derive(Default)]
+struct InlineGetterFinder {
+    function_ids: BTreeSet<u32>,
+}
+
+impl<'ir> Visitor<'ir> for InlineGetterFinder {
+    fn visit_expression(&mut self, expression: &'ir Expression) {
+        if let Expression::Object { properties } = expression {
+            for property in properties {
+                if matches!(
+                    &property.key,
+                    PropertyKey::Ident(name) | PropertyKey::String(name) if name == "get"
+                ) {
+                    if let Expression::Function { id, .. } = &property.value {
+                        self.function_ids.insert(id.0);
+                    }
+                }
+            }
+        }
+        self.walk_expression(expression);
+    }
+}
+
+pub(super) fn collect_inline_returns(
+    all_ir: &BTreeMap<u32, Vec<Statement>>,
+    registry: &crate::analysis::MetroRegistry,
+) -> Arc<BTreeMap<u32, crate::ir::Value>> {
+    let mut getters = InlineGetterFinder::default();
+    for function_id in registry.function_to_module.keys() {
+        if let Some(statements) = all_ir.get(function_id) {
+            for statement in statements {
+                getters.visit_statement(statement);
+            }
+        }
+    }
+    Arc::new(
+        getters
+            .function_ids
+            .into_iter()
+            .filter_map(|id| match all_ir.get(&id)?.as_slice() {
+                [Statement::Return(Some(crate::ir::Expression::Value(
+                    value @ (crate::ir::Value::Variable(_) | crate::ir::Value::Constant(_)),
+                )))] => Some((id, value.clone())),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{FunctionId, ObjectProperty, Value};
+
+    fn getter(id: u32) -> ObjectProperty {
+        ObjectProperty {
+            key: PropertyKey::Ident("get".into()),
+            value: Expression::Function {
+                id: FunctionId(id),
+                name: None,
+                is_arrow: false,
+                is_async: false,
+                is_generator: false,
+            },
+        }
+    }
+
+    #[test]
+    fn inline_returns_only_collects_referenced_liftable_getters() {
+        let mut registry = crate::analysis::MetroRegistry::new();
+        registry.function_to_module.insert(1, 100);
+
+        let mut all_ir = BTreeMap::from([
+            (
+                1,
+                vec![Statement::Expr(Expression::Object {
+                    properties: vec![getter(7), getter(9)],
+                })],
+            ),
+            (
+                7,
+                vec![Statement::Return(Some(Expression::Value(Value::Variable(
+                    "selected".into(),
+                ))))],
+            ),
+            (
+                8,
+                vec![Statement::Return(Some(Expression::Value(Value::Variable(
+                    "unreferenced".into(),
+                ))))],
+            ),
+            (
+                9,
+                vec![Statement::Return(Some(Expression::call(
+                    Expression::Value(Value::Variable("load".into())),
+                    Vec::new(),
+                )))],
+            ),
+        ]);
+        all_ir.insert(
+            10,
+            vec![Statement::Return(Some(Expression::Value(Value::Register(
+                0,
+            ))))],
+        );
+
+        let returns = collect_inline_returns(&all_ir, &registry);
+        assert_eq!(
+            returns.as_ref(),
+            &BTreeMap::from([(7, Value::Variable("selected".into()))])
+        );
+    }
+}
 
 // Pre-computed pipeline context that holds all intermediate analysis results.
 // Built once (expensive), then used to generate code for individual functions cheaply.
@@ -29,6 +144,8 @@ pub struct PipelineContext {
     // Pre-rendered inline function bodies (function_id → complete function expression string).
     // Built once after all IR is generated, supports multi-level nesting.
     pub(super) inline_bodies: Arc<BTreeMap<u32, String>>,
+    // Function ID -> return expression, only when the final IR is exactly one return.
+    pub(super) inline_returns: Arc<BTreeMap<u32, crate::ir::Value>>,
     // parent function id → its direct child function ids, inverted once from the
     // closure context's child → parent map. `extra_writes_for_function` walks this
     // per function, so building it per call was quadratic over the whole bundle.
@@ -45,7 +162,11 @@ impl PipelineContext {
     }
 
     // Run the full analysis pipeline with user-provided options.
-    pub fn build_with_options(file: &BytecodeFile, format: &BytecodeFormat, user_options: &DecompileOptionsV2) -> Result<Self> {
+    pub fn build_with_options(
+        file: &BytecodeFile,
+        format: &BytecodeFormat,
+        user_options: &DecompileOptionsV2,
+    ) -> Result<Self> {
         crate::configure_thread_pool();
 
         let total_start = std::time::Instant::now();
@@ -81,21 +202,21 @@ impl PipelineContext {
 
         // STAGE W5-W11: Name resolution (module names, closures, exports, IPA)
         let phase = super::progress::Phase::start("naming / IPA / closures");
-        let mut global_analysis = Self::run_naming_pipeline(
-            &mut all_ir, &mut registry, &mut closure_ctx, file,
-        );
+        let mut global_analysis =
+            Self::run_naming_pipeline(&mut all_ir, &mut registry, &mut closure_ctx, file);
         phase.finish();
 
         // STAGE W12-W16: Transform pipeline (inlining, async detection, post-IPA)
         let phase = super::progress::Phase::start("transforms (inline / async / cleanup)");
-        Self::run_transform_pipeline(
-            &mut all_ir, &mut closure_ctx, &mut global_analysis, file,
-        );
+        Self::run_transform_pipeline(&mut all_ir, &mut closure_ctx, &mut global_analysis, file);
         phase.finish();
 
         // Recover original worklet sources from embedded `__initData.code` strings.
         let worklet_sources = transforms::collect_worklet_sources(&all_ir);
-        log::debug!("[pipeline] recovered {} worklet sources", worklet_sources.len());
+        log::debug!(
+            "[pipeline] recovered {} worklet sources",
+            worklet_sources.len()
+        );
 
         // Invert the closure child → parent map once (parent → children), so the
         // per-function extra-writes walk does not rebuild it 100k+ times.
@@ -107,12 +228,14 @@ impl PipelineContext {
         }
 
         // STAGE W17: Inline body rendering
+        let inline_returns = collect_inline_returns(&all_ir, &registry);
         let mut ctx = PipelineContext {
             all_ir,
             registry,
             closure_ctx,
             global_analysis,
             inline_bodies: Arc::new(BTreeMap::new()),
+            inline_returns,
             child_functions,
             worklet_sources,
         };
@@ -120,10 +243,18 @@ impl PipelineContext {
         let phase = super::progress::Phase::start("inline body rendering");
         let t = std::time::Instant::now();
         ctx.build_all_inline_bodies(file);
-        log::debug!("[pipeline] inline body rendering: {:.2?} ({} of {} functions)", t.elapsed(), ctx.inline_bodies.len(), file.header.function_count);
+        log::debug!(
+            "[pipeline] inline body rendering: {:.2?} ({} of {} functions)",
+            t.elapsed(),
+            ctx.inline_bodies.len(),
+            file.header.function_count
+        );
         phase.finish_with(format!("{} bodies", ctx.inline_bodies.len()));
 
-        log::debug!("[pipeline] exception handlers: {} functions with try/catch", file.exception_handlers.len());
+        log::debug!(
+            "[pipeline] exception handlers: {} functions with try/catch",
+            file.exception_handlers.len()
+        );
         log::debug!("[pipeline] TOTAL: {:.2?}", total_start.elapsed());
         super::progress::status(format!(
             "analysis complete in {:.1}s",
@@ -133,9 +264,11 @@ impl PipelineContext {
         Ok(ctx)
     }
 
-
     // Phase 1b: Detect Metro modules by scanning the global function with minimal IR.
-    fn build_metro_registry(file: &BytecodeFile, format: &BytecodeFormat) -> crate::analysis::MetroRegistry {
+    fn build_metro_registry(
+        file: &BytecodeFile,
+        format: &BytecodeFormat,
+    ) -> crate::analysis::MetroRegistry {
         let t = std::time::Instant::now();
         let raw_options = DecompileOptionsV2 {
             resolve_strings: true,
@@ -156,7 +289,11 @@ impl PipelineContext {
         if let Ok(stmts) = generate_ir(file, format, global_idx, &raw_options, None, false) {
             registry.analyze_statements_with_params(&stmts, &param_counts);
         }
-        log::debug!("[pipeline] metro detection: {:.2?} ({} modules)", t.elapsed(), registry.modules.len());
+        log::debug!(
+            "[pipeline] metro detection: {:.2?} ({} modules)",
+            t.elapsed(),
+            registry.modules.len()
+        );
         registry
     }
 
@@ -186,7 +323,10 @@ impl PipelineContext {
                 })
                 .collect()
         };
-        log::debug!("[pipeline] optimized IR generation (parallel): {:.2?}", t.elapsed());
+        log::debug!(
+            "[pipeline] optimized IR generation (parallel): {:.2?}",
+            t.elapsed()
+        );
 
         let t = std::time::Instant::now();
         let mut all_ir = BTreeMap::new();
@@ -269,7 +409,10 @@ impl PipelineContext {
             }
             count
         };
-        log::debug!("[pipeline] closure property naming: {:.2?} ({closure_renames} variables renamed)", t.elapsed());
+        log::debug!(
+            "[pipeline] closure property naming: {:.2?} ({closure_renames} variables renamed)",
+            t.elapsed()
+        );
 
         // STAGE W11: Definition-site closure naming
         let def_renames = transforms::rename_closures_from_definitions(all_ir);
@@ -283,7 +426,10 @@ impl PipelineContext {
         // run last among the naming stages.
         let t = std::time::Instant::now();
         crate::analysis::metro::rewrite_dependency_maps_late(all_ir, registry, closure_ctx);
-        log::debug!("[pipeline] dependencyMap rewrite (post-naming): {:.2?}", t.elapsed());
+        log::debug!(
+            "[pipeline] dependencyMap rewrite (post-naming): {:.2?}",
+            t.elapsed()
+        );
 
         global_analysis
     }
@@ -332,13 +478,21 @@ impl PipelineContext {
                         *stmts = convert_yields_to_awaits(old);
                     }
                 }
-                log::debug!("[pipeline] async detection: {} functions converted yield→await", async_gen_ids.len());
+                log::debug!(
+                    "[pipeline] async detection: {} functions converted yield→await",
+                    async_gen_ids.len()
+                );
             }
         }
 
         // STAGE W15: Unwrap Babel async wrappers
         if let Some(ctx) = closure_ctx.as_mut() {
-            let unwrapped = async_detection::unwrap_async_wrappers(all_ir, ctx, &mut global_analysis.param_names, file);
+            let unwrapped = async_detection::unwrap_async_wrappers(
+                all_ir,
+                ctx,
+                &mut global_analysis.param_names,
+                file,
+            );
             if unwrapped > 0 {
                 log::debug!("[pipeline] async wrapper unwrap: {unwrapped} functions unwrapped");
             }
@@ -468,7 +622,10 @@ impl PipelineContext {
     }
 
     // Apply closure resolution to all functions using the given closure context.
-    fn resolve_all_closures(all_ir: &mut BTreeMap<u32, Vec<Statement>>, closure_ctx: &ClosureContext) {
+    fn resolve_all_closures(
+        all_ir: &mut BTreeMap<u32, Vec<Statement>>,
+        closure_ctx: &ClosureContext,
+    ) {
         let mut keys: Vec<_> = all_ir.keys().copied().collect();
         keys.sort();
         for i in keys {
@@ -505,7 +662,10 @@ impl PipelineContext {
     }
 
     // Resolve the module a function belongs to (directly or via parent closures).
-    pub(super) fn resolve_module_for_function(&self, function_id: u32) -> Option<&crate::analysis::MetroModule> {
+    pub(super) fn resolve_module_for_function(
+        &self,
+        function_id: u32,
+    ) -> Option<&crate::analysis::MetroModule> {
         // Direct module factory
         if let Some(&mod_id) = self.registry.function_to_module.get(&function_id) {
             return self.registry.modules.get(&mod_id);
@@ -529,7 +689,10 @@ impl PipelineContext {
     }
 
     // Build import map (dep_module_id → name) for a module.
-    pub(super) fn build_import_map(&self, module: &crate::analysis::MetroModule) -> BTreeMap<u32, String> {
+    pub(super) fn build_import_map(
+        &self,
+        module: &crate::analysis::MetroModule,
+    ) -> BTreeMap<u32, String> {
         let mut imports = BTreeMap::new();
         for &dep_id in &module.dependencies {
             if let Some(dep_mod) = self.registry.modules.get(&dep_id) {
@@ -569,40 +732,66 @@ impl PipelineContext {
         transforms::extra_writes_from_nested_bodies(&bodies)
     }
 
+    /// Return the structured IR that code generation consumes after parameter
+    /// renaming, cleanup, and declaration insertion. Consumers that validate
+    /// generated source must use this view rather than the earlier analysis IR.
+    pub fn prepared_function_ir(
+        &self,
+        file: &BytecodeFile,
+        function_id: u32,
+    ) -> Option<Vec<Statement>> {
+        if self.worklet_source_for(file, function_id).is_some() {
+            return None;
+        }
+        let mut statements = self.all_ir.get(&function_id)?.clone();
+        let factory_module = self
+            .registry
+            .function_to_module
+            .contains_key(&function_id)
+            .then(|| self.registry.get_module_for_function(function_id))
+            .flatten();
+        let param_names: Option<Cow<'_, [Option<String>]>> = factory_module
+            .map(|module| Cow::Owned(module.roles.canonical_param_names()))
+            .or_else(|| {
+                self.global_analysis
+                    .param_names
+                    .get(&function_id)
+                    .map(|names| Cow::Borrowed(names.as_slice()))
+            });
+        if let Some(param_names) = param_names.as_deref() {
+            transforms::exports::rename_param_registers(&mut statements, param_names);
+        }
+        statements = transforms::cleanup_noise(statements);
+        transforms::rename_reserved_words(&mut statements);
+        let params = param_names
+            .as_deref()
+            .map(|names| {
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| name.clone().unwrap_or_else(|| format!("arg{index}")))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| get_function_params(file, function_id));
+        let extra = self.extra_writes_for_function(function_id);
+        transforms::insert_declarations_with_extra_writes(&mut statements, &params, &extra);
+        Some(statements)
+    }
+
     // Generate decompiled code for a single function using cached analysis.
     pub fn generate_function_code(&self, file: &BytecodeFile, function_id: u32) -> String {
         // Reanimated worklet: emit its recovered original source.
         if let Some(src) = self.worklet_source_for(file, function_id) {
             return format!("{src}\n");
         }
-        let Some(statements) = self.all_ir.get(&function_id) else {
+        let Some(statements) = self.prepared_function_ir(file, function_id) else {
             return format!("// Error: no IR for function {function_id}\n");
         };
 
-        let mut statements = statements.clone();
-
-        // Apply IPA parameter names to the IR
-        if let Some(param_names) = self.global_analysis.param_names.get(&function_id) {
-            transforms::exports::rename_param_registers(&mut statements, param_names);
-        }
-
-        // Lightweight cleanup after IPA renames (self-assignments, reserved words)
-        statements = transforms::cleanup_noise(statements);
-        transforms::rename_reserved_words(&mut statements);
-
-        // Get function name
-        let function_name = get_function_name(file, function_id);
-
-        // Get params with IPA names
-        let params = if let Some(names) = self.global_analysis.param_names.get(&function_id) {
-            names
-                .iter()
-                .enumerate()
-                .map(|(idx, n)| n.clone().unwrap_or_else(|| format!("arg{idx}")))
-                .collect()
-        } else {
-            get_function_params(file, function_id)
-        };
+        // Factory roles are structural. Keep them canonical instead of allowing
+        // IPA display names to erase the distinction between `exports` and a
+        // local object derived from it (for example a TypeScript enum object).
+        let is_factory = self.registry.function_to_module.contains_key(&function_id);
 
         // Resolve module context and build import map
         let module = self.resolve_module_for_function(function_id);
@@ -610,13 +799,12 @@ impl PipelineContext {
 
         // Use pre-built inline bodies for nested function rendering
         let codegen_options = CodegenOptions::default();
-        let mut codegen = Codegen::new(codegen_options).with_inline_bodies(Arc::clone(&self.inline_bodies));
+        let mut codegen = Codegen::new(codegen_options)
+            .with_inline_bodies(Arc::clone(&self.inline_bodies))
+            .with_inline_returns(Arc::clone(&self.inline_returns));
         if let Some(imports) = import_map {
             codegen = codegen.with_imports(imports);
         }
-
-        // Check if this is a module factory (directly)
-        let is_factory = self.registry.function_to_module.contains_key(&function_id);
 
         if is_factory {
             // Build dep_names (index→name) for ESM mode
@@ -628,32 +816,43 @@ impl PipelineContext {
                 }
             };
             let mut dep_names = BTreeMap::new();
+            let mut absolute_dep_names = BTreeMap::new();
             for (idx, &dep_id) in module.dependencies.iter().enumerate() {
                 if let Some(dep_mod) = self.registry.modules.get(&dep_id) {
-                    if let Some(name) = &dep_mod.name {
-                        dep_names.insert(idx as u32, name.clone());
+                    let name = if let Some(name) = &dep_mod.name {
+                        name.clone()
                     } else {
-                        dep_names.insert(idx as u32, format!("module_{dep_id}"));
-                    }
+                        format!("module_{dep_id}")
+                    };
+                    dep_names.insert(idx as u32, name.clone());
+                    absolute_dep_names.insert(dep_id, name);
                 }
             }
-            codegen = codegen.with_esm_mode(dep_names);
-            let extra = self.extra_writes_for_function(function_id);
-            transforms::insert_declarations_with_extra_writes(&mut statements, &params, &extra);
-            codegen.generate_esm_module(
-                &statements,
-                module.module_id,
-                module.name.as_deref(),
-            )
+            codegen = codegen
+                .with_esm_mode_and_roles(dep_names, module.roles.clone())
+                .with_absolute_dep_names(absolute_dep_names);
+            codegen.generate_esm_module(&statements, module.module_id, module.name.as_deref())
         } else {
-            // Insert const/let declarations into the IR before codegen
-            let extra = self.extra_writes_for_function(function_id);
-            transforms::insert_declarations_with_extra_writes(&mut statements, &params, &extra);
-
             let body = codegen.generate_statements(&statements);
+            let function_name = get_function_name(file, function_id);
+            let params = if let Some(names) = self.global_analysis.param_names.get(&function_id) {
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, name)| name.clone().unwrap_or_else(|| format!("arg{idx}")))
+                    .collect()
+            } else {
+                get_function_params(file, function_id)
+            };
 
-            let is_async = self.closure_ctx.as_ref().is_some_and(|c| c.is_async(function_id));
-            let is_generator = self.closure_ctx.as_ref().is_some_and(|c| c.is_generator(function_id));
+            let is_async = self
+                .closure_ctx
+                .as_ref()
+                .is_some_and(|c| c.is_async(function_id));
+            let is_generator = self
+                .closure_ctx
+                .as_ref()
+                .is_some_and(|c| c.is_generator(function_id));
             // Async generators (Babel pattern) render as async, not function*
             let is_generator = is_generator && !is_async;
             let async_prefix = if is_async { "async " } else { "" };
@@ -697,15 +896,11 @@ fn generator_wrapper_target(body: &[Statement]) -> Option<u32> {
     };
     let is_env_slot_name = |n: &str| {
         n.starts_with("closure_")
-            || (n.len() >= 2
-                && n.starts_with('c')
-                && n[1..].chars().all(|c| c.is_ascii_digit()))
+            || (n.len() >= 2 && n.starts_with('c') && n[1..].chars().all(|c| c.is_ascii_digit()))
     };
     let is_env_init = |s: &Statement| -> bool {
         match s {
-            Statement::Let { name, value, .. } => {
-                is_env_slot_name(name) && is_zero(value)
-            }
+            Statement::Let { name, value, .. } => is_env_slot_name(name) && is_zero(value),
             Statement::Assign {
                 target: AssignTarget::ClosureVar { .. },
                 value,
@@ -731,16 +926,14 @@ fn generator_wrapper_target(body: &[Statement]) -> Option<u32> {
                 is_generator: true,
                 ..
             } => Some(id.0),
-            Expression::Call {
-                callee,
-                arguments,
-            } if arguments.is_empty()
-                || (arguments.len() == 1
-                    && matches!(
-                        &arguments[0],
-                        Expression::Value(Value::Constant(crate::ir::Constant::Undefined))
-                            | Expression::Value(Value::This)
-                    )) =>
+            Expression::Call { callee, arguments }
+                if arguments.is_empty()
+                    || (arguments.len() == 1
+                        && matches!(
+                            &arguments[0],
+                            Expression::Value(Value::Constant(crate::ir::Constant::Undefined))
+                                | Expression::Value(Value::This)
+                        )) =>
             {
                 match callee.as_ref() {
                     Expression::Function {

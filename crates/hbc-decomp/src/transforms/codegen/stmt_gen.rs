@@ -1,4 +1,4 @@
-use super::{Codegen, sanitize_loop_var, replace_whole_word};
+use super::{replace_whole_word, sanitize_loop_var, Codegen};
 use crate::ir::Statement;
 
 impl Codegen {
@@ -13,10 +13,6 @@ impl Codegen {
                 if first_char.is_ascii_digit() || first_char == '"' || first_char == '\'' {
                     return String::new();
                 }
-                // Skip global aliases (const Object = globalThis.Object, const Object2 = ...)
-                if Self::is_global_alias_def(&name, value) {
-                    return String::new();
-                }
                 // Skip self-assignments (const x = x)
                 if let crate::ir::Expression::Value(crate::ir::Value::Variable(v)) = value {
                     if crate::util::sanitize_identifier(v) == name {
@@ -24,12 +20,21 @@ impl Codegen {
                     }
                 }
                 // Simplify `let x = undefined;` → `let x;` and `const x = undefined;` → `let x;`
-                if matches!(value, crate::ir::Expression::Value(crate::ir::Value::Constant(crate::ir::Constant::Undefined))) {
+                if matches!(
+                    value,
+                    crate::ir::Expression::Value(crate::ir::Value::Constant(
+                        crate::ir::Constant::Undefined
+                    ))
+                ) {
                     return format!("{indent}let {name};\n");
                 }
                 // Convert `const name = function name(...)` → `function name(...)`
                 // when function name matches variable name (redundant named expression)
-                if let crate::ir::Expression::Function { name: Some(fn_name), .. } = value {
+                if let crate::ir::Expression::Function {
+                    name: Some(fn_name),
+                    ..
+                } = value
+                {
                     if crate::util::sanitize_identifier(fn_name) == name {
                         let rendered = self.generate_expr(value);
                         return format!("{indent}{rendered}\n");
@@ -43,47 +48,55 @@ impl Codegen {
                 // that share a register-derived name don't each emit a clashing
                 // `let`. Emit the pattern as a bare assignment; object patterns
                 // are parenthesized so `{` is not parsed as a block.
-                if matches!(target,
+                if matches!(
+                    target,
                     crate::ir::AssignTarget::DestructuringObject(_)
-                    | crate::ir::AssignTarget::DestructuringObjectRest { .. }
+                        | crate::ir::AssignTarget::DestructuringObjectRest { .. }
                 ) {
-                    return format!("{indent}({} = {});\n", self.generate_assign_target(target), self.generate_expr(value));
+                    return format!(
+                        "{indent}({} = {});\n",
+                        self.generate_assign_target(target),
+                        self.generate_expr(value)
+                    );
                 }
-                if matches!(target,
+                if matches!(
+                    target,
                     crate::ir::AssignTarget::DestructuringArray(_)
-                    | crate::ir::AssignTarget::DestructuringArrayRest { .. }
+                        | crate::ir::AssignTarget::DestructuringArrayRest { .. }
                 ) {
-                    return format!("{indent}{} = {};\n", self.generate_assign_target(target), self.generate_expr(value));
+                    return format!(
+                        "{indent}{} = {};\n",
+                        self.generate_assign_target(target),
+                        self.generate_expr(value)
+                    );
                 }
-                // Skip assigns to invalid variable names (numeric constants like `0 = 0;`)
+                // Skip self-assignments after applying the same identifier
+                // sanitization used for reads and declarations.
                 if let crate::ir::AssignTarget::Variable(name) = target {
-                    let first_char = name.chars().next().unwrap_or('_');
-                    if first_char.is_ascii_digit() || first_char == '"' || first_char == '\'' {
-                        return String::new();
-                    }
-                    // Also skip self-assignments: `x = x;`
                     if let crate::ir::Expression::Value(crate::ir::Value::Variable(v)) = value {
-                        if v == name {
+                        if crate::util::sanitize_identifier(v)
+                            == crate::util::sanitize_identifier(name)
+                        {
                             return String::new();
                         }
                     }
                 }
                 // Skip module.exports.__esModule and module.exports.default = module.exports
                 if let crate::ir::AssignTarget::Member { object, property } = target {
-                    let obj_str = self.generate_expr(object);
-                    if obj_str.ends_with(".exports") {
+                    if self.is_module_exports_expr(object) {
                         if property == "__esModule" {
                             return String::new();
                         }
-                        if property == "default" {
-                            let val_str = self.generate_expr(value);
-                            if val_str.ends_with(".exports") || val_str == "module.exports" {
-                                return String::new();
-                            }
+                        if property == "default" && self.is_module_exports_expr(value) {
+                            return String::new();
                         }
                     }
                 }
-                format!("{indent}{} = {};\n", self.generate_assign_target(target), self.generate_expr(value))
+                format!(
+                    "{indent}{} = {};\n",
+                    self.generate_assign_target(target),
+                    self.generate_expr(value)
+                )
             }
             Statement::Delete { target, result: _ } => {
                 let target_str = self.generate_expr(target);
@@ -105,7 +118,12 @@ impl Codegen {
             }
             Statement::Return(Some(e)) => {
                 // return undefined; → return;
-                if matches!(e, crate::ir::Expression::Value(crate::ir::Value::Constant(crate::ir::Constant::Undefined))) {
+                if matches!(
+                    e,
+                    crate::ir::Expression::Value(crate::ir::Value::Constant(
+                        crate::ir::Constant::Undefined
+                    ))
+                ) {
                     format!("{indent}return;\n")
                 } else {
                     format!("{indent}return {};\n", self.generate_expr(e))
@@ -127,7 +145,10 @@ impl Codegen {
                 target,
                 fallthrough,
             } => {
-                format!("{indent}if ({}) goto {target} else goto {fallthrough};\n", self.generate_expr(condition))
+                format!(
+                    "{indent}if ({}) goto {target} else goto {fallthrough};\n",
+                    self.generate_expr(condition)
+                )
             }
             Statement::If {
                 condition,
@@ -148,7 +169,10 @@ impl Codegen {
                 body,
             } => {
                 let var_name = sanitize_loop_var(variable, "item");
-                let mut out = format!("{indent}for (const {var_name} of {}) {{\n", self.generate_expr(iterable));
+                let mut out = format!(
+                    "{indent}for (const {var_name} of {}) {{\n",
+                    self.generate_expr(iterable)
+                );
                 self.indent_level += 1;
                 let body_str = self.generate_statements(body);
                 if var_name != *variable {
@@ -166,7 +190,10 @@ impl Codegen {
                 body,
             } => {
                 let var_name = sanitize_loop_var(variable, "key");
-                let mut out = format!("{indent}for (const {var_name} in {}) {{\n", self.generate_expr(object));
+                let mut out = format!(
+                    "{indent}for (const {var_name} in {}) {{\n",
+                    self.generate_expr(object)
+                );
                 self.indent_level += 1;
                 let body_str = self.generate_statements(body);
                 if var_name != *variable {
@@ -250,6 +277,7 @@ impl Codegen {
                 methods,
                 ..
             } => {
+                let name = crate::util::sanitize_identifier(name);
                 let mut out = format!("{indent}class {name}");
                 if let Some(sc) = super_class {
                     out.push_str(&format!(" extends {}", self.generate_expr(sc)));
@@ -282,7 +310,12 @@ impl Codegen {
                         let async_prefix = if *is_async { "async " } else { "" };
                         // Async generators (Babel pattern) render as async, not function*
                         let gen = if *is_generator && !*is_async { "*" } else { "" };
-                        let params = method.params.join(", ");
+                        let params = method
+                            .params
+                            .iter()
+                            .map(|param| crate::util::sanitize_identifier(param))
+                            .collect::<Vec<_>>()
+                            .join(", ");
 
                         if let Some(body) = &method.body {
                             out.push_str(&format!(
@@ -301,7 +334,10 @@ impl Codegen {
                         }
                     } else {
                         // Fallback
-                        out.push_str(&format!("{kind_prefix}{}() {{ ... }}\n", method.key));
+                        out.push_str(&format!(
+                            "{kind_prefix}{}() {{ /* compiled code */ }}\n",
+                            method.key
+                        ));
                     }
                 }
 

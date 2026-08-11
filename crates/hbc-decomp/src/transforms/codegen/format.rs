@@ -1,18 +1,36 @@
 use super::Codegen;
 
 impl Codegen {
-    pub(super) fn format_member_access(&self, obj: &str, opt: &str, key: &crate::ir::PropertyKey) -> String {
-        crate::ir::expr::display::format_member_access_with(obj, opt, key, |e| self.generate_expr(e))
+    pub(super) fn format_member_access(
+        &self,
+        obj: &str,
+        opt: &str,
+        key: &crate::ir::PropertyKey,
+    ) -> String {
+        crate::ir::expr::display::format_member_access_with(obj, opt, key, |e| {
+            self.generate_expr(e)
+        })
     }
 
-    pub(super) fn format_call(&self, callee_str: &str, _callee_expr: Option<&crate::ir::Expression>, arguments: &[crate::ir::Expression], extra_suffix: &str) -> String {
+    pub(super) fn format_call(
+        &self,
+        callee_str: &str,
+        _callee_expr: Option<&crate::ir::Expression>,
+        arguments: &[crate::ir::Expression],
+        extra_suffix: &str,
+    ) -> String {
         // After strip_hermes_this() in the pipeline, `this` has already been removed from
         // Call arguments. All remaining arguments are real user-visible arguments.
-        format!("{}({}){}", callee_str, self.join_exprs(arguments), extra_suffix)
+        format!(
+            "{}({}){}",
+            callee_str,
+            self.join_exprs(arguments),
+            extra_suffix
+        )
     }
 
     pub(super) fn format_property(&self, prop: &crate::ir::ObjectProperty) -> String {
-        use crate::ir::{Value, Expression, PropertyKey};
+        use crate::ir::{Expression, PropertyKey, Value};
 
         // Shorthand: { x } instead of { x: x }
         if let PropertyKey::Ident(key_name) = &prop.key {
@@ -25,7 +43,13 @@ impl Codegen {
 
         // Method shorthand: { foo() { ... } } instead of { foo: function foo() { ... } }
         if let PropertyKey::Ident(key_name) = &prop.key {
-            if let Expression::Function { name: Some(fn_name), is_generator, is_async, .. } = &prop.value {
+            if let Expression::Function {
+                name: Some(fn_name),
+                is_generator,
+                is_async,
+                ..
+            } = &prop.value
+            {
                 if key_name == fn_name {
                     let rendered = self.generate_expr(&prop.value);
                     // Strip "function name" or "async function name" prefix to get method shorthand
@@ -55,7 +79,11 @@ impl Codegen {
             }
         }
 
-        format!("{}: {}", crate::ir::expr::display::format_key(&prop.key), self.generate_expr(&prop.value))
+        format!(
+            "{}: {}",
+            crate::ir::expr::display::format_key(&prop.key),
+            self.generate_expr(&prop.value)
+        )
     }
 
     pub(super) fn generate_assign_target(&self, target: &crate::ir::AssignTarget) -> String {
@@ -88,34 +116,45 @@ impl Codegen {
                 }
             }
             AssignTarget::DestructuringArray(elements) => {
-                let elems: Vec<String> = elements.iter()
-                    .map(|e| e.as_ref().map(|(t, def)| {
-                        let t_str = self.generate_assign_target(t);
-                        if let Some(d) = def {
-                            format!("{} = {}", t_str, self.generate_expr(d))
-                        } else {
-                            t_str
-                        }
-                    }).unwrap_or_default())
+                let elems: Vec<String> = elements
+                    .iter()
+                    .map(|e| {
+                        e.as_ref()
+                            .map(|(t, def)| {
+                                let t_str = self.generate_assign_target(t);
+                                if let Some(d) = def {
+                                    format!("{} = {}", t_str, self.generate_expr(d))
+                                } else {
+                                    t_str
+                                }
+                            })
+                            .unwrap_or_default()
+                    })
                     .collect();
                 format!("[{}]", elems.join(", "))
             }
             AssignTarget::DestructuringArrayRest { elements, rest } => {
-                let mut elems: Vec<String> = elements.iter()
-                    .map(|e| e.as_ref().map(|(t, def)| {
-                        let t_str = self.generate_assign_target(t);
-                        if let Some(d) = def {
-                            format!("{} = {}", t_str, self.generate_expr(d))
-                        } else {
-                            t_str
-                        }
-                    }).unwrap_or_default())
+                let mut elems: Vec<String> = elements
+                    .iter()
+                    .map(|e| {
+                        e.as_ref()
+                            .map(|(t, def)| {
+                                let t_str = self.generate_assign_target(t);
+                                if let Some(d) = def {
+                                    format!("{} = {}", t_str, self.generate_expr(d))
+                                } else {
+                                    t_str
+                                }
+                            })
+                            .unwrap_or_default()
+                    })
                     .collect();
                 elems.push(format!("...{}", self.generate_assign_target(rest)));
                 format!("[{}]", elems.join(", "))
             }
             AssignTarget::DestructuringObject(props) => {
-                let p: Vec<String> = props.iter()
+                let p: Vec<String> = props
+                    .iter()
                     .map(|(k, v, def)| {
                         let target_str = self.generate_assign_target(v);
                         let base = if let AssignTarget::Variable(name) = v {
@@ -138,7 +177,8 @@ impl Codegen {
                 format!("{{ {} }}", p.join(", "))
             }
             AssignTarget::DestructuringObjectRest { properties, rest } => {
-                let mut p: Vec<String> = properties.iter()
+                let mut p: Vec<String> = properties
+                    .iter()
                     .map(|(k, v, def)| {
                         let target_str = self.generate_assign_target(v);
                         let base = if let AssignTarget::Variable(name) = v {

@@ -35,7 +35,10 @@ const MAGIC: [u8; 4] = *b"HDC1";
 
 // Standard cache path for an input file: `<input>.hdcache` next to it.
 pub fn default_cache_path(input: &Path) -> PathBuf {
-    let mut name = input.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = input
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(".hdcache");
     input.with_file_name(name)
 }
@@ -158,12 +161,14 @@ impl PipelineContext {
                 child_functions.entry(parent).or_default().push(child);
             }
         }
+        let inline_returns = super::context::collect_inline_returns(&snap.all_ir, &snap.registry);
         PipelineContext {
             all_ir: snap.all_ir,
             registry: snap.registry,
             closure_ctx: snap.closure_ctx,
             global_analysis: snap.global_analysis,
             inline_bodies: Arc::new(snap.inline_bodies),
+            inline_returns,
             child_functions,
             worklet_sources: snap.worklet_sources,
         }
@@ -227,6 +232,7 @@ mod tests {
             closure_ctx: None,
             global_analysis: GlobalAnalysis::new(),
             inline_bodies: Arc::new(BTreeMap::from([(42u32, "body".to_string())])),
+            inline_returns: Arc::new(BTreeMap::new()),
             child_functions: BTreeMap::new(),
             worklet_sources: BTreeMap::new(),
         };
@@ -242,7 +248,10 @@ mod tests {
         assert_eq!(m.roles.module_idx, 4); // modern 7-param layout survived
         assert_eq!(m.exports.get("default"), Some(&42));
         assert!(restored.all_ir.contains_key(&42));
-        assert_eq!(restored.inline_bodies.get(&42).map(String::as_str), Some("body"));
+        assert_eq!(
+            restored.inline_bodies.get(&42).map(String::as_str),
+            Some("body")
+        );
     }
 
     #[test]
