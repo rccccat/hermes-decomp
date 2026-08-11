@@ -29,7 +29,10 @@ const MAGIC: [u8; 4] = *b"HDC1";
 
 // Standard cache path for an input file: `<input>.hdcache` next to it.
 pub fn default_cache_path(input: &Path) -> PathBuf {
-    let mut name = input.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = input
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(".hdcache");
     input.with_file_name(name)
 }
@@ -118,12 +121,14 @@ impl PipelineContext {
     }
 
     fn from_snapshot(snap: PipelineSnapshot) -> Self {
+        let inline_returns = super::context::collect_inline_returns(&snap.all_ir, &snap.registry);
         PipelineContext {
             all_ir: snap.all_ir,
             registry: snap.registry,
             closure_ctx: snap.closure_ctx,
             global_analysis: snap.global_analysis,
             inline_bodies: Arc::new(snap.inline_bodies),
+            inline_returns,
             worklet_sources: snap.worklet_sources,
         }
     }
@@ -186,6 +191,7 @@ mod tests {
             closure_ctx: None,
             global_analysis: GlobalAnalysis::new(),
             inline_bodies: Arc::new(BTreeMap::from([(42u32, "body".to_string())])),
+            inline_returns: Arc::new(BTreeMap::new()),
             worklet_sources: BTreeMap::new(),
         };
 
@@ -200,22 +206,39 @@ mod tests {
         assert_eq!(m.roles.module_idx, 4); // modern 7-param layout survived
         assert_eq!(m.exports.get("default"), Some(&42));
         assert!(restored.all_ir.contains_key(&42));
-        assert_eq!(restored.inline_bodies.get(&42).map(String::as_str), Some("body"));
+        assert_eq!(
+            restored.inline_bodies.get(&42).map(String::as_str),
+            Some("body")
+        );
     }
 
     #[test]
     fn stale_header_is_rejected() {
-        let want = CacheHeader { magic: MAGIC, cache_version: CACHE_VERSION, file_hash: [1u8; 32], options_key: 0 };
+        let want = CacheHeader {
+            magic: MAGIC,
+            cache_version: CACHE_VERSION,
+            file_hash: [1u8; 32],
+            options_key: 0,
+        };
         // Same file must match itself.
         assert!(want.matches(&want));
         // A different bytecode hash must be rejected (stale, not a cache hit).
-        let other_file = CacheHeader { file_hash: [9u8; 32], ..want };
+        let other_file = CacheHeader {
+            file_hash: [9u8; 32],
+            ..want
+        };
         assert!(!want.matches(&other_file));
         // A different cache-format version must be rejected.
-        let other_version = CacheHeader { cache_version: CACHE_VERSION + 1, ..want };
+        let other_version = CacheHeader {
+            cache_version: CACHE_VERSION + 1,
+            ..want
+        };
         assert!(!want.matches(&other_version));
         // Different output-affecting options must be rejected.
-        let other_opts = CacheHeader { options_key: 1, ..want };
+        let other_opts = CacheHeader {
+            options_key: 1,
+            ..want
+        };
         assert!(!want.matches(&other_opts));
     }
 }

@@ -3,10 +3,10 @@
 // Maximum depth for following single-return wrapper chains to find the innermost body.
 const MAX_WRAPPER_CHAIN_DEPTH: usize = 10;
 
-use std::collections::BTreeMap;
 use crate::analysis::ClosureContext;
 use crate::file::BytecodeFile;
 use crate::ir::Statement;
+use std::collections::BTreeMap;
 
 // Detect the Babel async-to-generator pattern: `asyncGeneratorStep.default(function*() { ... })`
 // or `_asyncToGenerator(function*() { ... })`. Returns the function IDs of generator functions
@@ -24,7 +24,6 @@ pub(super) fn detect_async_generator_wrappers(all_ir: &BTreeMap<u32, Vec<Stateme
 }
 
 fn collect_async_generators_from_stmt(stmt: &Statement, results: &mut Vec<u32>) {
-
     match stmt {
         Statement::Assign { value, .. } | Statement::Let { value, .. } => {
             collect_async_generators_from_expr(value, results);
@@ -32,28 +31,64 @@ fn collect_async_generators_from_stmt(stmt: &Statement, results: &mut Vec<u32>) 
         Statement::Expr(e) | Statement::Return(Some(e)) | Statement::Throw(e) => {
             collect_async_generators_from_expr(e, results);
         }
-        Statement::If { condition, then_body, else_body } => {
+        Statement::If {
+            condition,
+            then_body,
+            else_body,
+        } => {
             collect_async_generators_from_expr(condition, results);
-            for s in then_body { collect_async_generators_from_stmt(s, results); }
-            for s in else_body { collect_async_generators_from_stmt(s, results); }
+            for s in then_body {
+                collect_async_generators_from_stmt(s, results);
+            }
+            for s in else_body {
+                collect_async_generators_from_stmt(s, results);
+            }
         }
         Statement::While { condition, body } | Statement::DoWhile { body, condition } => {
             collect_async_generators_from_expr(condition, results);
-            for s in body { collect_async_generators_from_stmt(s, results); }
+            for s in body {
+                collect_async_generators_from_stmt(s, results);
+            }
         }
-        Statement::For { init, condition, update, body } => {
-            if let Some(s) = init { collect_async_generators_from_stmt(s, results); }
-            if let Some(e) = condition { collect_async_generators_from_expr(e, results); }
-            if let Some(s) = update { collect_async_generators_from_stmt(s, results); }
-            for s in body { collect_async_generators_from_stmt(s, results); }
+        Statement::For {
+            init,
+            condition,
+            update,
+            body,
+        } => {
+            if let Some(s) = init {
+                collect_async_generators_from_stmt(s, results);
+            }
+            if let Some(e) = condition {
+                collect_async_generators_from_expr(e, results);
+            }
+            if let Some(s) = update {
+                collect_async_generators_from_stmt(s, results);
+            }
+            for s in body {
+                collect_async_generators_from_stmt(s, results);
+            }
         }
-        Statement::TryCatch { try_body, catch_body, finally_body, .. } => {
-            for s in try_body { collect_async_generators_from_stmt(s, results); }
-            for s in catch_body { collect_async_generators_from_stmt(s, results); }
-            for s in finally_body { collect_async_generators_from_stmt(s, results); }
+        Statement::TryCatch {
+            try_body,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            for s in try_body {
+                collect_async_generators_from_stmt(s, results);
+            }
+            for s in catch_body {
+                collect_async_generators_from_stmt(s, results);
+            }
+            for s in finally_body {
+                collect_async_generators_from_stmt(s, results);
+            }
         }
         Statement::Block(inner) => {
-            for s in inner { collect_async_generators_from_stmt(s, results); }
+            for s in inner {
+                collect_async_generators_from_stmt(s, results);
+            }
         }
         _ => {}
     }
@@ -68,7 +103,12 @@ fn collect_async_generators_from_expr(expr: &crate::ir::Expression, results: &mu
         Expression::Call { callee, arguments } => {
             // Check for any call with a generator function as first argument
             // In Babel async, this is the _asyncToGenerator(function*() {...}) pattern
-            if let Some(Expression::Function { id, is_generator: true, .. }) = arguments.first() {
+            if let Some(Expression::Function {
+                id,
+                is_generator: true,
+                ..
+            }) = arguments.first()
+            {
                 results.push(id.0);
             }
             // Recurse into callee and arguments
@@ -84,7 +124,11 @@ fn collect_async_generators_from_expr(expr: &crate::ir::Expression, results: &mu
         Expression::Unary { operand, .. } => {
             collect_async_generators_from_expr(operand, results);
         }
-        Expression::Conditional { condition, then_expr, else_expr } => {
+        Expression::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
             collect_async_generators_from_expr(condition, results);
             collect_async_generators_from_expr(then_expr, results);
             collect_async_generators_from_expr(else_expr, results);

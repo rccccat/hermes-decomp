@@ -4,11 +4,11 @@
 // Handles deep nesting chains; 5 passes covers most real-world depths.
 const MAX_INLINE_BODY_PASSES: usize = 5;
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
 use crate::file::BytecodeFile;
 use crate::ir::Statement;
 use crate::transforms::{self, Codegen, CodegenOptions};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::super::get_function_params;
 use super::PipelineContext;
@@ -45,24 +45,31 @@ impl PipelineContext {
     }
 
     // Precompute IPA-renamed, cleaned, and declaration-inserted statements for all non-factory functions.
-    fn prepare_render_bodies(&self, file: &BytecodeFile) -> BTreeMap<u32, (Vec<String>, Vec<Statement>)> {
+    fn prepare_render_bodies(
+        &self,
+        file: &BytecodeFile,
+    ) -> BTreeMap<u32, (Vec<String>, Vec<Statement>)> {
         let mut prepared = BTreeMap::new();
         for (&func_id, stmts) in &self.all_ir {
             if self.registry.function_to_module.contains_key(&func_id) {
                 continue;
             }
-            let params: Vec<String> = if let Some(names) = self.global_analysis.param_names.get(&func_id) {
-                names.iter().enumerate()
-                    .map(|(idx, n)| n.clone().unwrap_or_else(|| format!("arg{idx}")))
-                    .collect()
-            } else {
-                get_function_params(file, func_id)
-            };
+            let params: Vec<String> =
+                if let Some(names) = self.global_analysis.param_names.get(&func_id) {
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, n)| n.clone().unwrap_or_else(|| format!("arg{idx}")))
+                        .collect()
+                } else {
+                    get_function_params(file, func_id)
+                };
 
             let mut body_stmts = stmts.clone();
             if let Some(param_names) = self.global_analysis.param_names.get(&func_id) {
                 transforms::exports::rename_param_registers(&mut body_stmts, param_names);
-            }            body_stmts = transforms::cleanup_noise(body_stmts);
+            }
+            body_stmts = transforms::cleanup_noise(body_stmts);
             transforms::rename_reserved_words(&mut body_stmts);
             transforms::insert_declarations(&mut body_stmts, &params);
 
@@ -100,19 +107,32 @@ impl PipelineContext {
             let body_trimmed: String = body
                 .trim_end()
                 .lines()
-                .map(|line| if line.is_empty() { String::new() } else { format!("  {line}") })
+                .map(|line| {
+                    if line.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {line}")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
 
             // Get function properties (is_arrow, etc.) from closure context and bytecode header
-            let is_async = self.closure_ctx.as_ref().is_some_and(|c| c.is_async(func_id));
-            let is_generator = self.closure_ctx.as_ref().is_some_and(|c| c.is_generator(func_id));
+            let is_async = self
+                .closure_ctx
+                .as_ref()
+                .is_some_and(|c| c.is_async(func_id));
+            let is_generator = self
+                .closure_ctx
+                .as_ref()
+                .is_some_and(|c| c.is_generator(func_id));
             // Async generators (Babel pattern) should render as async, not function*
             let is_generator = is_generator && !is_async;
             // Arrow heuristic: anonymous, not generator, doesn't use `this`
             let uses_this = stmts_use_this(body_stmts);
             let is_arrow = !is_generator && !uses_this;
-            let func_name = file.function_headers
+            let func_name = file
+                .function_headers
                 .get(func_id as usize)
                 .and_then(|h| file.string_at(h.function_name()))
                 .filter(|e| !e.value.is_empty() && crate::util::is_valid_identifier(&e.value))
@@ -122,12 +142,13 @@ impl PipelineContext {
             let gen_star = if is_generator { "*" } else { "" };
             let params_str = params.join(", ");
 
-            let rendered = if is_arrow && func_name.is_none() {
+            let mut rendered = if is_arrow && func_name.is_none() {
                 // Arrow function rendering
                 if body_stmts.len() == 1 {
                     if let Statement::Return(Some(expr)) = &body_stmts[0] {
                         // Concise arrow: (params) => expr
-                        let expr_str = inner_codegen.generate_statements(&[Statement::Expr(expr.clone())]);
+                        let expr_str =
+                            inner_codegen.generate_statements(&[Statement::Expr(expr.clone())]);
                         let expr_trimmed = expr_str.trim().trim_end_matches(';');
                         // Wrap in parens if it starts with { (object literal ambiguity)
                         if expr_trimmed.starts_with('{') {
@@ -155,6 +176,7 @@ impl PipelineContext {
                 }
             };
 
+            rendered.shrink_to_fit();
             result.insert(func_id, rendered);
         }
 
@@ -178,13 +200,20 @@ fn stmt_uses_this(stmt: &crate::ir::Statement) -> bool {
         Statement::Expr(e) | Statement::Return(Some(e)) | Statement::Throw(e) => expr_uses_this(e),
         Statement::Assign { target, value } => target_uses_this(target) || expr_uses_this(value),
         Statement::Let { value, .. } => expr_uses_this(value),
-        Statement::If { condition, then_body, else_body } => {
-            expr_uses_this(condition) || stmts_use_this(then_body) || stmts_use_this(else_body)
-        }
+        Statement::If {
+            condition,
+            then_body,
+            else_body,
+        } => expr_uses_this(condition) || stmts_use_this(then_body) || stmts_use_this(else_body),
         Statement::While { condition, body } | Statement::DoWhile { body, condition } => {
             expr_uses_this(condition) || stmts_use_this(body)
         }
-        Statement::For { init, condition, update, body } => {
+        Statement::For {
+            init,
+            condition,
+            update,
+            body,
+        } => {
             init.as_ref().is_some_and(|s| stmt_uses_this(s))
                 || condition.as_ref().is_some_and(expr_uses_this)
                 || update.as_ref().is_some_and(|s| stmt_uses_this(s))
@@ -193,12 +222,21 @@ fn stmt_uses_this(stmt: &crate::ir::Statement) -> bool {
         Statement::ForIn { object, body, .. } => expr_uses_this(object) || stmts_use_this(body),
         Statement::ForOf { iterable, body, .. } => expr_uses_this(iterable) || stmts_use_this(body),
         Statement::Block(inner) => stmts_use_this(inner),
-        Statement::TryCatch { try_body, catch_body, finally_body, .. } => {
-            stmts_use_this(try_body) || stmts_use_this(catch_body) || stmts_use_this(finally_body)
-        }
-        Statement::Switch { discriminant, cases, default } => {
+        Statement::TryCatch {
+            try_body,
+            catch_body,
+            finally_body,
+            ..
+        } => stmts_use_this(try_body) || stmts_use_this(catch_body) || stmts_use_this(finally_body),
+        Statement::Switch {
+            discriminant,
+            cases,
+            default,
+        } => {
             expr_uses_this(discriminant)
-                || cases.iter().any(|(e, body)| expr_uses_this(e) || stmts_use_this(body))
+                || cases
+                    .iter()
+                    .any(|(e, body)| expr_uses_this(e) || stmts_use_this(body))
                 || default.as_ref().is_some_and(|d| stmts_use_this(d))
         }
         _ => false,
@@ -215,9 +253,11 @@ fn expr_uses_this(expr: &crate::ir::Expression) -> bool {
             expr_uses_this(callee) || arguments.iter().any(expr_uses_this)
         }
         Expression::Member { object, .. } => expr_uses_this(object),
-        Expression::Conditional { condition, then_expr, else_expr } => {
-            expr_uses_this(condition) || expr_uses_this(then_expr) || expr_uses_this(else_expr)
-        }
+        Expression::Conditional {
+            condition,
+            then_expr,
+            else_expr,
+        } => expr_uses_this(condition) || expr_uses_this(then_expr) || expr_uses_this(else_expr),
         Expression::Array { elements } => elements.iter().flatten().any(expr_uses_this),
         Expression::Object { properties } => properties.iter().any(|p| expr_uses_this(&p.value)),
         Expression::Assignment { target, value } => expr_uses_this(target) || expr_uses_this(value),
